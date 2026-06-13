@@ -1,0 +1,313 @@
+import java.util.LinkedList;
+import java.util.List;
+import java.util.Stack;
+
+public class ProcessorNoCache {
+    private Memory mem;
+    public List<String> output = new LinkedList<>();
+    public long clockCycles = 0;
+
+    private Word32[] registers = new Word32[32];
+    private ALU alu = new ALU();
+    private int pc = 0;
+    private boolean halted = false;
+    private Stack<Integer> callStack = new Stack<>();
+
+    private Word16 currentInstruction = new Word16();
+    private int opcode;
+    private boolean isCallReturnFormat;
+    private boolean isImmediate;
+    private int srcReg;
+    private int dstReg;
+    private int immediateValue;
+    private int callReturnValue;
+
+    private Word32 op1 = new Word32();
+    private Word32 op2 = new Word32();
+    private Word32 result = new Word32();
+
+    public ProcessorNoCache(Memory m) {
+        mem = m;
+        for (int i = 0; i < 32; i++) {
+            registers[i] = new Word32();
+        }
+    }
+
+    public void run() {
+        halted = false;
+        pc = 0;
+        clockCycles = 0;
+        while (!halted) {
+            fetch();
+            decode();
+            execute();
+            store();
+        }
+    }
+
+    private void fetch() {
+        int memAddr = pc / 2;
+        Word32 memAddrWord = new Word32();
+        TestConverter.fromInt(memAddr, memAddrWord);
+
+        memAddrWord.copy(mem.address);
+        mem.read();
+        clockCycles += 300; // Direct main memory access: 300 cycles
+
+        Word32 fullWord = new Word32();
+        mem.value.copy(fullWord);
+
+        currentInstruction = new Word16();
+        if (pc % 2 == 0) {
+            fullWord.getTopHalf(currentInstruction);
+        } else {
+            fullWord.getBottomHalf(currentInstruction);
+        }
+    }
+
+    private int extractBits(Word16 instr, int start, int count) {
+        int value = 0;
+        Bit temp = new Bit(false);
+        for (int i = 0; i < count; i++) {
+            instr.getBitN(start + i, temp);
+            if (temp.getValue()) {
+                value += (1 << (count - 1 - i));
+            }
+        }
+        return value;
+    }
+
+    private int signExtend(int value, int bits) {
+        if ((value & (1 << (bits - 1))) != 0) {
+            value -= (1 << bits);
+        }
+        return value;
+    }
+
+    private void decode() {
+        opcode = extractBits(currentInstruction, 0, 5);
+        isCallReturnFormat = (opcode == 0 || opcode == 8 || opcode == 9
+                || opcode == 10 || (opcode >= 12 && opcode <= 17));
+
+        op1 = new Word32();
+        op2 = new Word32();
+        result = new Word32();
+
+        if (isCallReturnFormat) {
+            callReturnValue = signExtend(extractBits(currentInstruction, 5, 11), 11);
+            if (opcode == 9 || (opcode >= 12 && opcode <= 17)) {
+                TestConverter.fromInt(pc / 2, op1);
+                TestConverter.fromInt(callReturnValue, op2);
+            }
+        } else {
+            Bit bit5 = new Bit(false);
+            currentInstruction.getBitN(5, bit5);
+            isImmediate = bit5.getValue();
+
+            if (isImmediate) {
+                immediateValue = signExtend(extractBits(currentInstruction, 6, 5), 5);
+                dstReg = extractBits(currentInstruction, 11, 5);
+            } else {
+                srcReg = extractBits(currentInstruction, 6, 5);
+                dstReg = extractBits(currentInstruction, 11, 5);
+            }
+
+            switch (opcode) {
+                case 20:
+                    if (isImmediate) {
+                        TestConverter.fromInt(immediateValue, op1);
+                    } else {
+                        registers[srcReg].copy(op1);
+                    }
+                    break;
+                case 19:
+                    if (isImmediate) {
+                        TestConverter.fromInt(immediateValue, op1);
+                        registers[dstReg].copy(op2);
+                    } else {
+                        registers[srcReg].copy(op1);
+                        registers[dstReg].copy(op2);
+                    }
+                    break;
+                case 18:
+                    registers[dstReg].copy(op1);
+                    if (isImmediate) {
+                        TestConverter.fromInt(immediateValue, op2);
+                    } else {
+                        registers[dstReg].copy(op2);
+                    }
+                    break;
+                default:
+                    registers[dstReg].copy(op1);
+                    if (isImmediate) {
+                        TestConverter.fromInt(immediateValue, op2);
+                    } else {
+                        registers[srcReg].copy(op2);
+                    }
+                    break;
+            }
+        }
+    }
+
+    private void setALUInstruction(int opcode) {
+        Bit t = new Bit(true);
+        Bit f = new Bit(false);
+        for (int i = 0; i < 5; i++) {
+            alu.instruction.setBitN(i, ((opcode >> (4 - i)) & 1) == 1 ? t : f);
+        }
+    }
+
+    private void addALUCycles(int opcode) {
+        switch (opcode) {
+            case 3: // multiply
+                clockCycles += 10;
+                break;
+            case 1: case 2: case 5: case 6: case 7: case 4: case 11:
+                clockCycles += 2;
+                break;
+        }
+    }
+
+    private void execute() {
+        switch (opcode) {
+            case 0:
+                halted = true;
+                break;
+            case 8:
+                if (callReturnValue == 0) {
+                    printReg();
+                } else if (callReturnValue == 1) {
+                    printMem();
+                }
+                break;
+            case 9:
+                callStack.push(pc / 2 + 1);
+                op1.copy(alu.op1);
+                op2.copy(alu.op2);
+                alu.result = new Word32();
+                setALUInstruction(opcode);
+                alu.doInstruction();
+                alu.result.copy(result);
+                clockCycles += 2;
+                break;
+            case 10:
+                break;
+            case 18:
+                Word32 loadAddr = new Word32();
+                Adder.add(op1, op2, loadAddr);
+                clockCycles += 2;
+
+                loadAddr.copy(mem.address);
+                mem.read();
+                clockCycles += 300; // Main memory access: 300 cycles
+                mem.value.copy(result);
+                break;
+            case 19:
+                Word32 storeAddr = new Word32();
+                Adder.add(op2, new Word32(), storeAddr);
+                clockCycles += 2;
+
+                storeAddr.copy(mem.address);
+                op1.copy(mem.value);
+                mem.write();
+                clockCycles += 300; // Main memory access: 300 cycles
+                break;
+            case 20:
+                op1.copy(result);
+                break;
+            default:
+                op1.copy(alu.op1);
+                op2.copy(alu.op2);
+                alu.result = new Word32();
+                setALUInstruction(opcode);
+                alu.doInstruction();
+                alu.result.copy(result);
+                addALUCycles(opcode);
+                break;
+        }
+    }
+
+    private void store() {
+        switch (opcode) {
+            case 0:
+                break;
+            case 8:
+                pc++;
+                break;
+            case 9:
+                pc = TestConverter.toInt(result) * 2;
+                break;
+            case 10:
+                pc = callStack.pop() * 2;
+                break;
+            case 12:
+                if (alu.less.getValue() || alu.equal.getValue()) {
+                    pc = TestConverter.toInt(result) * 2;
+                } else { pc++; }
+                break;
+            case 13:
+                if (alu.less.getValue()) {
+                    pc = TestConverter.toInt(result) * 2;
+                } else { pc++; }
+                break;
+            case 14:
+                if (!alu.less.getValue()) {
+                    pc = TestConverter.toInt(result) * 2;
+                } else { pc++; }
+                break;
+            case 15:
+                if (!alu.less.getValue() && !alu.equal.getValue()) {
+                    pc = TestConverter.toInt(result) * 2;
+                } else { pc++; }
+                break;
+            case 16:
+                if (alu.equal.getValue()) {
+                    pc = TestConverter.toInt(result) * 2;
+                } else { pc++; }
+                break;
+            case 17:
+                if (!alu.equal.getValue()) {
+                    pc = TestConverter.toInt(result) * 2;
+                } else { pc++; }
+                break;
+            case 11:
+                pc++;
+                break;
+            case 18:
+            case 20:
+                result.copy(registers[dstReg]);
+                pc++;
+                break;
+            case 19:
+                pc++;
+                break;
+            default:
+                result.copy(registers[dstReg]);
+                pc++;
+                break;
+        }
+    }
+
+    private void printReg() {
+        for (int i = 0; i < 32; i++) {
+            var line = "r" + i + ":" + registers[i].toString();
+            output.add(line);
+            System.out.println(line);
+        }
+    }
+
+    private void printMem() {
+        for (int i = 0; i < 1000; i++) {
+            Word32 addr = new Word32();
+            TestConverter.fromInt(i, addr);
+            addr.copy(mem.address);
+            mem.read();
+            clockCycles += 300;
+            Word32 value = new Word32();
+            mem.value.copy(value);
+            var line = i + ":" + value + "(" + TestConverter.toInt(value) + ")";
+            output.add(line);
+            System.out.println(line);
+        }
+    }
+}
